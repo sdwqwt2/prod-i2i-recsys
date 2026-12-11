@@ -15,32 +15,57 @@ from src.metrics import evaluate_generator_ablation, evaluate_predictions
 from src.prepare import prepare_data
 from src.validation import load_or_create_val_split
 
+CAND_VERSION = "v2"
+DEFAULT_TOP_K_FINAL = 180
+
 SOURCE_NAMES = [
     "funnel",
     "i2i_knn",
+    "i2i_knn_rec",
+    "i2i_knn_int",
     "i2i_covis",
     "i2i_act",
     "u2i_knn",
+    "u2i_knn_short",
+    "u2i_knn_high",
+    "u2i_knn_rec",
+    "u2i_knn_int",
     "u2i_covis",
     "u2i_act",
     "pop_loc24",
+    "pop_new24",
     "pop_loc72",
     "pop_reg24",
     "fallback",
 ]
 
-# Временные веса RRF только для обрезки пула кандидатов и базового замера до обучения бустинга
+AUX_COLS = [
+    "u2i_knn_max",
+    "u2i_knn_n_seeds",
+    "u2i_rec_n_seeds",
+    "i2i_co_users",
+    "u2i_co_users_max",
+    "u2i_co_n_seeds",
+]
+
 RRF_PARAMS: dict[str, tuple[float, float]] = {
-    "funnel": (5.0, 5.0),
-    "u2i_act": (3.0, 10.0),
-    "i2i_act": (2.8, 10.0),
-    "u2i_covis": (2.5, 10.0),
-    "i2i_covis": (2.4, 10.0),
-    "u2i_knn": (2.3, 10.0),
-    "i2i_knn": (2.2, 10.0),
-    "pop_loc24": (1.4, 15.0),
-    "pop_loc72": (1.0, 20.0),
-    "pop_reg24": (0.5, 25.0),
+    "funnel": (6.0, 5.0),
+    "u2i_knn": (3.2, 10.0),
+    "u2i_knn_int": (3.0, 10.0),
+    "u2i_knn_rec": (2.8, 10.0),
+    "u2i_knn_short": (2.6, 10.0),
+    "u2i_knn_high": (2.6, 10.0),
+    "u2i_act": (2.2, 10.0),
+    "u2i_covis": (1.8, 10.0),
+    "i2i_knn": (2.1, 10.0),
+    "i2i_knn_int": (2.0, 10.0),
+    "i2i_knn_rec": (1.9, 10.0),
+    "i2i_act": (1.6, 10.0),
+    "i2i_covis": (1.4, 10.0),
+    "pop_loc24": (1.2, 15.0),
+    "pop_new24": (1.2, 15.0),
+    "pop_loc72": (0.8, 20.0),
+    "pop_reg24": (0.4, 25.0),
     "fallback": (0.05, 50.0),
 }
 
@@ -148,38 +173,42 @@ def _extract_topk_from_csr(
     return np.concatenate(out_seeds), np.concatenate(out_cands), np.concatenate(out_scores)
 
 
-def _compute_bucket_knn(
-        ui_df: pl.DataFrame,
+def _run_sparse_knn(
+        df_sub: pl.DataFrame,
         seed_df: pl.DataFrame,
         active_ids_df: pl.DataFrame,
-        top_k: int = 80,
-        max_user_items: int = 400,
+        seed_col: str,
+        cand_col: str,
+        out_col: str,
+        top_k: int = 100,
         alpha: float = 0.5,
         beta_u: float = 0.75,
         beta_i: float = 0.35,
         batch_size: int = 512,
 ) -> pl.DataFrame:
-    """RP3beta-подобный разреженный ItemKNN внутри одного бакета (microcat_id, region_id)."""
-    empty = pl.DataFrame(schema={"seed_item": pl.Int32, "item_id": pl.Int32, "s_knn": pl.Float32})
-    df = ui_df.filter((pl.col("u_cnt") >= 2) & (pl.col("u_cnt") <= max_user_items))
-    if df.is_empty():
+    """Асимметричный RP3beta ItemKNN внутри одного бакета (microcat_id, region_id)."""
+    empty = pl.DataFrame(schema={"seed_item": pl.Int32, "item_id": pl.Int32, out_col: pl.Float32})
+    if df_sub.is_empty():
         return empty
 
-    # Степени считаем до фильтрации кандидатов по активному каталогу, чтобы учесть закрытые объявления
-    user_deg = df.group_by("user_id").agg(pl.col("w_ui").sum().alias("u_deg"))
-    item_deg = df.group_by("item_id").agg(pl.col("w_ui").sum().alias("i_deg"))
+    user_deg = df_sub.group_by("user_id").agg(pl.col(cand_col).sum().alias("u_deg"))
+    seed_deg = df_sub.group_by("item_id").agg(pl.col(seed_col).sum().alias("s_deg"))
+    cand_deg = df_sub.group_by("item_id").agg(pl.col(cand_col).sum().alias("c_deg"))
 
-    seed_rows = df.join(seed_df, on="item_id", how="semi")
+    seed_rows = df_sub.join(seed_df, on="item_id", how="semi")
     if seed_rows.is_empty():
         return empty
 
     seed_users = seed_rows.select("user_id").unique()
-    cand_rows = df.join(seed_users, on="user_id", how="semi").join(active_ids_df, on="item_id", how="semi")
+    cand_rows = df_sub.join(seed_users, on="user_id", how="semi").join(active_ids_df, on="item_id", how="semi")
     if cand_rows.is_empty():
         return empty
 
     common_users = cand_rows.select("user_id").unique()
-    seed_rows = seed_rows.join(common_users, on="user_id", how="semi").join(item_deg, on="item_id", how="left")
+    seed_rows = (
+        seed_rows.join(common_users, on="user_id", how="semi")
+        .join(seed_deg, on="item_id", how="left")
+    )
     cand_rows = cand_rows.join(user_deg, on="user_id", how="left")
 
     u_ids = common_users["user_id"].sort().to_numpy()
@@ -188,17 +217,17 @@ def _compute_bucket_knn(
 
     s_u = np.searchsorted(u_ids, seed_rows["user_id"].to_numpy())
     s_c = np.searchsorted(s_ids, seed_rows["item_id"].to_numpy())
-    s_w = (seed_rows["w_ui"].to_numpy() / np.power(seed_rows["i_deg"].to_numpy() + 2.0, alpha)).astype(np.float32)
+    s_w = (seed_rows[seed_col].to_numpy() / np.power(seed_rows["s_deg"].to_numpy() + 2.0, alpha)).astype(np.float32)
 
     c_u = np.searchsorted(u_ids, cand_rows["user_id"].to_numpy())
     c_c = np.searchsorted(c_ids, cand_rows["item_id"].to_numpy())
-    c_w = (cand_rows["w_ui"].to_numpy() / np.power(cand_rows["u_deg"].to_numpy() + 1.0, beta_u)).astype(np.float32)
+    c_w = (cand_rows[cand_col].to_numpy() / np.power(cand_rows["u_deg"].to_numpy() + 1.0, beta_u)).astype(np.float32)
 
     x_seed = sparse.csc_matrix((s_w, (s_u, s_c)), shape=(len(u_ids), len(s_ids)), dtype=np.float32)
     x_cand = sparse.csr_matrix((c_w, (c_u, c_c)), shape=(len(u_ids), len(c_ids)), dtype=np.float32)
 
-    cand_deg_df = pl.DataFrame({"item_id": c_ids}).join(item_deg, on="item_id", how="left")
-    cand_norm = np.power(cand_deg_df["i_deg"].to_numpy() + 5.0, -beta_i).astype(np.float32)
+    cand_deg_df = pl.DataFrame({"item_id": c_ids}).join(cand_deg, on="item_id", how="left").sort("item_id")
+    cand_norm = np.power(cand_deg_df["c_deg"].to_numpy() + 5.0, -beta_i).astype(np.float32)
 
     all_s: list[np.ndarray] = []
     all_c: list[np.ndarray] = []
@@ -222,7 +251,7 @@ def _compute_bucket_knn(
         {
             "seed_item": np.concatenate(all_s),
             "item_id": np.concatenate(all_c),
-            "s_knn": np.concatenate(all_v),
+            out_col: np.concatenate(all_v),
         }
     )
 
@@ -238,17 +267,14 @@ def _compute_bucket_covis(
         max_user_items: int = 250,
         user_chunk_size: int = 10_000,
 ) -> pl.DataFrame:
-    """
-    Сессионный co-visitation (окно +-window_hours):
-      covis_sym: симметричная близость по времени внутри сессии;
-      covis_act: усиление переходов к favorite (x4) и first_text_message (x10).
-    """
+    """Сессионный co-visitation (окно +-window_hours) с подсчётом числа уникальных пользователей co_cnt."""
     empty = pl.DataFrame(
         schema={
             "seed_item": pl.Int32,
             "item_id": pl.Int32,
             "covis_sym": pl.Float32,
             "covis_act": pl.Float32,
+            "co_cnt": pl.Float32,
         }
     )
     df = ui_df.filter((pl.col("u_cnt") >= 2) & (pl.col("u_cnt") <= max_user_items))
@@ -288,7 +314,13 @@ def _compute_bucket_covis(
         )
         if pairs.is_empty():
             return pl.DataFrame(
-                schema={"seed_item": pl.Int32, "item_id": pl.Int32, "w_sym": pl.Float32, "w_act": pl.Float32}
+                schema={
+                    "seed_item": pl.Int32,
+                    "item_id": pl.Int32,
+                    "w_sym": pl.Float32,
+                    "w_act": pl.Float32,
+                    "co_cnt": pl.Float32,
+                }
             )
         dt_h = (pl.col("ts_c") - pl.col("ts_s")).abs().cast(pl.Float32) / US_IN_HOUR
         prox_w = 1.0 / (1.0 + dt_h / 0.5)
@@ -313,6 +345,7 @@ def _compute_bucket_covis(
             .agg(
                 pl.col("bw").sum().alias("w_sym"),
                 pl.col("aw").sum().alias("w_act"),
+                pl.len().cast(pl.Float32).alias("co_cnt"),
             )
         )
 
@@ -334,6 +367,7 @@ def _compute_bucket_covis(
         agg = pl.concat(chunks).group_by(["seed_item", "item_id"]).agg(
             pl.col("w_sym").sum(),
             pl.col("w_act").sum(),
+            pl.col("co_cnt").sum(),
         )
 
     if agg.is_empty():
@@ -351,7 +385,7 @@ def _compute_bucket_covis(
             .cast(pl.Float32)
             .alias("covis_act"),
         )
-        .select("seed_item", "item_id", "covis_sym", "covis_act")
+        .select("seed_item", "item_id", "covis_sym", "covis_act", "co_cnt")
     )
 
     top_sym = _top_k_with_rank(agg, ["seed_item"], "covis_sym", "_rs", top_k).select("seed_item", "item_id")
@@ -388,6 +422,27 @@ def _build_pop(
         .agg(pl.col("w").sum().cast(pl.Float32).alias(score_name))
         .join(active_reg.select("item_id", "location_id"), on="item_id", how="inner")
     )
+
+
+def _expand_i2i_to_requests(
+        i2i_tbl: pl.DataFrame,
+        reg_req: pl.DataFrame,
+        blocked_reg: pl.DataFrame,
+        score_col: str,
+        name: str,
+        top_k: int,
+) -> pl.DataFrame:
+    if i2i_tbl.is_empty():
+        return _empty_src(name)
+    raw = (
+        reg_req.select("req_idx", "user_id", "anchor_item_id")
+        .join(i2i_tbl.select("seed_item", "item_id", score_col), left_on="anchor_item_id", right_on="seed_item",
+              how="inner")
+        .filter(pl.col("item_id") != pl.col("anchor_item_id"))
+        .join(blocked_reg, on=["user_id", "item_id"], how="anti")
+        .select("req_idx", "item_id", pl.col(score_col).alias(f"s_{name}"))
+    )
+    return _format_src(_top_k_with_rank(raw, ["req_idx"], f"s_{name}", f"r_{name}", top_k), name)
 
 
 def _expand_u2i_to_requests(
@@ -468,11 +523,13 @@ def _process_region(
         blocked_reg: pl.DataFrame,
         cutoff_us: int,
         top_k_final: int,
-        n_user_seeds: int,
+        n_user_seeds_knn: int,
+        n_user_seeds_cov: int,
         k_funnel: int,
         k_i2i: int,
         k_u2i: int,
         k_pop_loc24: int,
+        k_pop_new24: int,
         k_pop_loc72: int,
         k_pop_reg24: int,
         k_fallback: int,
@@ -481,11 +538,22 @@ def _process_region(
     active_ids_df = active_reg.select("item_id")
 
     sources: dict[str, pl.DataFrame] = {name: _empty_src(name) for name in SOURCE_NAMES}
+    aux_u2i_knn = pl.DataFrame(
+        schema={"user_id": pl.Int32, "item_id": pl.Int32, "u2i_knn_max": pl.Float32, "u2i_knn_n_seeds": pl.Float32})
+    aux_u2i_rec = pl.DataFrame(schema={"user_id": pl.Int32, "item_id": pl.Int32, "u2i_rec_n_seeds": pl.Float32})
+    aux_i2i_cov = pl.DataFrame(schema={"anchor_item_id": pl.Int32, "item_id": pl.Int32, "i2i_co_users": pl.Float32})
+    aux_u2i_cov = pl.DataFrame(
+        schema={"user_id": pl.Int32, "item_id": pl.Int32, "u2i_co_users_max": pl.Float32, "u2i_co_n_seeds": pl.Float32})
 
     if not reg_hist.is_empty():
         user_hist_reg = reg_hist.join(reg_users_df, on="user_id", how="semi")
+        empty_seeds = pl.DataFrame(schema={"user_id": pl.Int32, "seed_item": pl.Int32, "seed_w": pl.Float32})
+        user_seeds_knn = empty_seeds
+        user_seeds_short = empty_seeds
+        user_seeds_high = empty_seeds
+        user_seeds_cov = empty_seeds
 
-        # 1. Личная воронка пользователя (favorite и view без сообщений)
+        # 1. Личная воронка пользователя и три набора затравок (seeds) для U2I
         if not user_hist_reg.is_empty():
             u_items = (
                 user_hist_reg.filter(pl.col("event_code") != 2)
@@ -524,8 +592,7 @@ def _process_region(
                     "funnel",
                 )
 
-            # Затравки (seeds) для U2I: включаем и first_text_message, и закрытые объявления
-            seeds_raw = (
+            seeds_base = (
                 user_hist_reg.group_by(["user_id", "item_id"])
                 .agg(
                     pl.col("event_code").max().alias("max_ev"),
@@ -538,130 +605,223 @@ def _process_region(
                     .alias("ev_w"),
                     ((cutoff_us - pl.col("last_ts")).clip(lower_bound=0).cast(pl.Float32) / US_IN_HOUR).alias("age_h"),
                 )
-                .with_columns((pl.col("ev_w") / (1.0 + pl.col("age_h") / 12.0)).cast(pl.Float32).alias("seed_w"))
+                .with_columns((pl.col("ev_w") / (1.0 + pl.col("age_h") / 16.0)).cast(pl.Float32).alias("seed_w"))
             )
-            user_seeds = _top_k_with_rank(seeds_raw, ["user_id"], "seed_w", "_rs", n_user_seeds).select(
-                "user_id", pl.col("item_id").alias("seed_item"), "seed_w"
+            ranked_seeds = _top_k_with_rank(seeds_base, ["user_id"], "seed_w", "_rs", n_user_seeds_knn)
+            user_seeds_knn = ranked_seeds.select("user_id", pl.col("item_id").alias("seed_item"), "seed_w")
+            user_seeds_cov = (
+                ranked_seeds.filter(pl.col("_rs") <= n_user_seeds_cov)
+                .select("user_id", pl.col("item_id").alias("seed_item"), "seed_w")
             )
-        else:
-            user_seeds = pl.DataFrame(schema={"user_id": pl.Int32, "seed_item": pl.Int32, "seed_w": pl.Float32})
 
-        seed_df = pl.concat(
+            # Короткий фокус текущей сессии: 3 самых свежих взаимодействия
+            user_seeds_short = (
+                seeds_base.sort(["user_id", "last_ts", "max_ev", "item_id"], descending=[False, True, True, False])
+                .group_by("user_id", maintain_order=True)
+                .head(3)
+                .with_columns(
+                    (1.0 / (1.0 + 0.5 * pl.int_range(pl.len()).over("user_id").cast(pl.Float32)))
+                    .cast(pl.Float32)
+                    .alias("seed_w")
+                )
+                .select("user_id", pl.col("item_id").alias("seed_item"), "seed_w")
+            )
+
+            # Затравки высокой интенции: только favorite и first_text_message
+            high_raw = seeds_base.filter(pl.col("max_ev") >= 1).with_columns(
+                (
+                        pl.when(pl.col("max_ev") == 2).then(2.0).otherwise(1.0)
+                        / (1.0 + pl.col("age_h") / 24.0)
+                ).cast(pl.Float32).alias("high_w")
+            )
+            if not high_raw.is_empty():
+                user_seeds_high = _top_k_with_rank(high_raw, ["user_id"], "high_w", "_rh", 10).select(
+                    "user_id", pl.col("item_id").alias("seed_item"), pl.col("high_w").alias("seed_w")
+                )
+
+        seed_df_knn = pl.concat(
             [
                 reg_req.select(pl.col("anchor_item_id").alias("item_id")),
-                user_seeds.select(pl.col("seed_item").alias("item_id")),
+                user_seeds_knn.select(pl.col("seed_item").alias("item_id")),
+                user_seeds_short.select(pl.col("seed_item").alias("item_id")),
+                user_seeds_high.select(pl.col("seed_item").alias("item_id")),
             ]
         ).unique()
 
-        # Единая агрегация (user_id, item_id) по бакету для ItemKNN и Session Co-visitation
+        seed_df_cov = pl.concat(
+            [
+                reg_req.select(pl.col("anchor_item_id").alias("item_id")),
+                user_seeds_cov.select(pl.col("seed_item").alias("item_id")),
+            ]
+        ).unique()
+
+        # Единая агрегация (user_id, item_id) по бакету для всех трёх графов RP3beta и co-visitation
         decay_7d = -0.69314718 / (7.0 * 24.0)
-        ev_w_expr = (
+        decay_1d = -0.69314718 / 24.0
+        t_rec = cutoff_us - 4 * 24 * US_IN_HOUR
+
+        age_h_expr = (cutoff_us - pl.col("event_time_offset_us")).cast(pl.Float32) / US_IN_HOUR
+        w_base_ev = (
             pl.when(pl.col("event_code") == 2).then(5.0)
             .when(pl.col("event_code") == 1).then(3.0)
             .otherwise(1.0)
         )
+        w_int_ev = (
+            pl.when(pl.col("event_code") == 2).then(18.0)
+            .when(pl.col("event_code") == 1).then(6.0)
+            .otherwise(1.0)
+        )
+        dec7 = (age_h_expr * decay_7d).exp()
+
         ui_df = (
             reg_hist.with_columns(
-                (ev_w_expr * (((cutoff_us - pl.col("event_time_offset_us")) / US_IN_HOUR) * decay_7d).exp())
-                .cast(pl.Float32)
-                .alias("ew")
+                (w_base_ev * dec7).cast(pl.Float32).alias("ew_base"),
+                (w_int_ev * dec7).cast(pl.Float32).alias("ew_int"),
+                pl.when(pl.col("event_time_offset_us") > t_rec)
+                .then((w_base_ev * (age_h_expr * decay_1d).exp()).cast(pl.Float32))
+                .otherwise(pl.lit(0.0, dtype=pl.Float32))
+                .alias("ew_rec"),
             )
             .group_by(["user_id", "item_id"])
             .agg(
-                pl.col("ew").sum().log1p().cast(pl.Float32).alias("w_ui"),
+                pl.col("ew_base").sum().log1p().cast(pl.Float32).alias("w_ui"),
+                pl.col("ew_int").sum().log1p().cast(pl.Float32).alias("w_int"),
+                pl.col("ew_rec").sum().log1p().cast(pl.Float32).alias("w_rec"),
                 pl.col("event_time_offset_us").max().alias("last_ts"),
                 pl.col("event_code").max().alias("max_ev"),
             )
             .with_columns(pl.len().over("user_id").alias("u_cnt"))
         )
+        ui_knn_28d = ui_df.filter((pl.col("u_cnt") >= 2) & (pl.col("u_cnt") <= 450))
 
-        # 2. RP3beta ItemKNN (i2i от якоря + u2i от истории пользователя)
-        knn_tbl = _compute_bucket_knn(ui_df, seed_df, active_ids_df, top_k=max(k_i2i, k_u2i))
-        if not knn_tbl.is_empty():
-            i2i_knn_raw = (
-                reg_req.select("req_idx", "user_id", "anchor_item_id")
-                .join(knn_tbl, left_on="anchor_item_id", right_on="seed_item", how="inner")
-                .filter(pl.col("item_id") != pl.col("anchor_item_id"))
-                .join(blocked_reg, on=["user_id", "item_id"], how="anti")
-                .select("req_idx", "item_id", pl.col("s_knn").alias("s_i2i_knn"))
-            )
-            sources["i2i_knn"] = _format_src(
-                _top_k_with_rank(i2i_knn_raw, ["req_idx"], "s_i2i_knn", "r_i2i_knn", k_i2i),
-                "i2i_knn",
-            )
-
-            if not user_seeds.is_empty():
-                u2i_knn_user = (
-                    user_seeds.join(knn_tbl, on="seed_item", how="inner")
+        # 2a. Базовый RP3beta (28 дней, half-life 7д)
+        knn_base = _run_sparse_knn(
+            ui_knn_28d, seed_df_knn, active_ids_df, "w_ui", "w_ui", "s_knn",
+            top_k=120, alpha=0.5, beta_u=0.75, beta_i=0.35,
+        )
+        if not knn_base.is_empty():
+            sources["i2i_knn"] = _expand_i2i_to_requests(knn_base, reg_req, blocked_reg, "s_knn", "i2i_knn", k_i2i)
+            if not user_seeds_knn.is_empty():
+                u2i_all = (
+                    user_seeds_knn.join(knn_base, on="seed_item", how="inner")
                     .join(blocked_reg, on=["user_id", "item_id"], how="anti")
                     .group_by(["user_id", "item_id"])
-                    .agg((pl.col("seed_w") * pl.col("s_knn")).sum().cast(pl.Float32).alias("s_u2i_knn"))
+                    .agg(
+                        (pl.col("seed_w") * pl.col("s_knn")).sum().cast(pl.Float32).alias("s_u2i_knn"),
+                        pl.col("s_knn").max().cast(pl.Float32).alias("u2i_knn_max"),
+                        pl.len().cast(pl.Float32).alias("u2i_knn_n_seeds"),
+                    )
                 )
-                sources["u2i_knn"] = _expand_u2i_to_requests(
-                    u2i_knn_user, reg_req, "s_u2i_knn", "u2i_knn", k_u2i
-                )
+                sources["u2i_knn"] = _expand_u2i_to_requests(u2i_all, reg_req, "s_u2i_knn", "u2i_knn", k_u2i)
+                aux_u2i_knn = u2i_all.select("user_id", "item_id", "u2i_knn_max", "u2i_knn_n_seeds")
 
-        # 3. Session Co-visitation (симметричный и направленный на favorite/message)
-        cov_tbl = _compute_bucket_covis(ui_df, seed_df, active_ids_df, cutoff_us=cutoff_us, top_k=max(k_i2i, k_u2i))
+            if not user_seeds_short.is_empty():
+                u2i_short = (
+                    user_seeds_short.join(knn_base, on="seed_item", how="inner")
+                    .join(blocked_reg, on=["user_id", "item_id"], how="anti")
+                    .group_by(["user_id", "item_id"])
+                    .agg((pl.col("seed_w") * pl.col("s_knn")).sum().cast(pl.Float32).alias("s_u2i_knn_short"))
+                )
+                sources["u2i_knn_short"] = _expand_u2i_to_requests(u2i_short, reg_req, "s_u2i_knn_short",
+                                                                   "u2i_knn_short", 80)
+
+            if not user_seeds_high.is_empty():
+                u2i_high = (
+                    user_seeds_high.join(knn_base, on="seed_item", how="inner")
+                    .join(blocked_reg, on=["user_id", "item_id"], how="anti")
+                    .group_by(["user_id", "item_id"])
+                    .agg((pl.col("seed_w") * pl.col("s_knn")).sum().cast(pl.Float32).alias("s_u2i_knn_high"))
+                )
+                sources["u2i_knn_high"] = _expand_u2i_to_requests(u2i_high, reg_req, "s_u2i_knn_high", "u2i_knn_high",
+                                                                  80)
+
+        # 2b. Intent-weighted RP3beta (усиление переходов в favorite и first_text_message)
+        knn_int = _run_sparse_knn(
+            ui_knn_28d, seed_df_knn, active_ids_df, "w_ui", "w_int", "s_knn_int",
+            top_k=90, alpha=0.5, beta_u=0.75, beta_i=0.25,
+        )
+        if not knn_int.is_empty():
+            sources["i2i_knn_int"] = _expand_i2i_to_requests(knn_int, reg_req, blocked_reg, "s_knn_int", "i2i_knn_int",
+                                                             70)
+            if not user_seeds_knn.is_empty():
+                u2i_int = (
+                    user_seeds_knn.join(knn_int, on="seed_item", how="inner")
+                    .join(blocked_reg, on=["user_id", "item_id"], how="anti")
+                    .group_by(["user_id", "item_id"])
+                    .agg((pl.col("seed_w") * pl.col("s_knn_int")).sum().cast(pl.Float32).alias("s_u2i_knn_int"))
+                )
+                sources["u2i_knn_int"] = _expand_u2i_to_requests(u2i_int, reg_req, "s_u2i_knn_int", "u2i_knn_int", 90)
+
+        # 2c. Свежий RP3beta (последние 4 дня, half-life 24ч)
+        ui_knn_rec = (
+            ui_df.filter(pl.col("w_rec") > 0.0)
+            .with_columns(pl.len().over("user_id").alias("u_cnt_rec"))
+            .filter((pl.col("u_cnt_rec") >= 2) & (pl.col("u_cnt_rec") <= 300))
+        )
+        knn_rec = _run_sparse_knn(
+            ui_knn_rec, seed_df_knn, active_ids_df, "w_rec", "w_rec", "s_knn_rec",
+            top_k=90, alpha=0.45, beta_u=0.75, beta_i=0.20,
+        )
+        if not knn_rec.is_empty():
+            sources["i2i_knn_rec"] = _expand_i2i_to_requests(knn_rec, reg_req, blocked_reg, "s_knn_rec", "i2i_knn_rec",
+                                                             70)
+            if not user_seeds_knn.is_empty():
+                u2i_rec = (
+                    user_seeds_knn.join(knn_rec, on="seed_item", how="inner")
+                    .join(blocked_reg, on=["user_id", "item_id"], how="anti")
+                    .group_by(["user_id", "item_id"])
+                    .agg(
+                        (pl.col("seed_w") * pl.col("s_knn_rec")).sum().cast(pl.Float32).alias("s_u2i_knn_rec"),
+                        pl.len().cast(pl.Float32).alias("u2i_rec_n_seeds"),
+                    )
+                )
+                sources["u2i_knn_rec"] = _expand_u2i_to_requests(u2i_rec, reg_req, "s_u2i_knn_rec", "u2i_knn_rec", 90)
+                aux_u2i_rec = u2i_rec.select("user_id", "item_id", "u2i_rec_n_seeds")
+
+        # 3. Сессионный co-visitation (окно +-6ч) + счётчик уникальных со-посетителей
+        cov_tbl = _compute_bucket_covis(ui_df, seed_df_cov, active_ids_df, cutoff_us=cutoff_us, top_k=80)
         if not cov_tbl.is_empty():
-            i2i_cov_raw = (
-                reg_req.select("req_idx", "user_id", "anchor_item_id")
-                .join(cov_tbl, left_on="anchor_item_id", right_on="seed_item", how="inner")
-                .filter(pl.col("item_id") != pl.col("anchor_item_id"))
-                .join(blocked_reg, on=["user_id", "item_id"], how="anti")
+            aux_i2i_cov = cov_tbl.select(
+                pl.col("seed_item").alias("anchor_item_id"),
+                "item_id",
+                pl.col("co_cnt").alias("i2i_co_users"),
             )
-            sources["i2i_covis"] = _format_src(
-                _top_k_with_rank(
-                    i2i_cov_raw.select("req_idx", "item_id", pl.col("covis_sym").alias("s_i2i_covis")),
-                    ["req_idx"],
-                    "s_i2i_covis",
-                    "r_i2i_covis",
-                    k_i2i,
-                ),
-                "i2i_covis",
-            )
-            sources["i2i_act"] = _format_src(
-                _top_k_with_rank(
-                    i2i_cov_raw.select("req_idx", "item_id", pl.col("covis_act").alias("s_i2i_act")),
-                    ["req_idx"],
-                    "s_i2i_act",
-                    "r_i2i_act",
-                    k_i2i,
-                ),
-                "i2i_act",
-            )
+            sources["i2i_covis"] = _expand_i2i_to_requests(cov_tbl, reg_req, blocked_reg, "covis_sym", "i2i_covis", 60)
+            sources["i2i_act"] = _expand_i2i_to_requests(cov_tbl, reg_req, blocked_reg, "covis_act", "i2i_act", 60)
 
-            if not user_seeds.is_empty():
-                u2i_cov_user = (
-                    user_seeds.join(cov_tbl, on="seed_item", how="inner")
+            if not user_seeds_cov.is_empty():
+                u2i_cov = (
+                    user_seeds_cov.join(cov_tbl, on="seed_item", how="inner")
                     .join(blocked_reg, on=["user_id", "item_id"], how="anti")
                     .group_by(["user_id", "item_id"])
                     .agg(
                         (pl.col("seed_w") * pl.col("covis_sym")).sum().cast(pl.Float32).alias("s_u2i_covis"),
                         (pl.col("seed_w") * pl.col("covis_act")).sum().cast(pl.Float32).alias("s_u2i_act"),
+                        pl.col("co_cnt").max().cast(pl.Float32).alias("u2i_co_users_max"),
+                        pl.len().cast(pl.Float32).alias("u2i_co_n_seeds"),
                     )
                 )
-                sources["u2i_covis"] = _expand_u2i_to_requests(
-                    u2i_cov_user.select("user_id", "item_id", "s_u2i_covis"),
-                    reg_req,
-                    "s_u2i_covis",
-                    "u2i_covis",
-                    k_u2i,
-                )
-                sources["u2i_act"] = _expand_u2i_to_requests(
-                    u2i_cov_user.select("user_id", "item_id", "s_u2i_act"),
-                    reg_req,
-                    "s_u2i_act",
-                    "u2i_act",
-                    k_u2i,
-                )
+                sources["u2i_covis"] = _expand_u2i_to_requests(u2i_cov, reg_req, "s_u2i_covis", "u2i_covis", 75)
+                sources["u2i_act"] = _expand_u2i_to_requests(u2i_cov, reg_req, "s_u2i_act", "u2i_act", 75)
+                aux_u2i_cov = u2i_cov.select("user_id", "item_id", "u2i_co_users_max", "u2i_co_n_seeds")
 
-        # 4. Свежая популярность (короткое окно 24ч и среднее окно 72ч)
+        # 4. Свежая популярность и новинки последних 24ч
         pop24 = _build_pop(reg_hist, active_reg, cutoff_us, window_hours=24, half_life_hours=6.0, score_name="p24")
         pop72 = _build_pop(reg_hist, active_reg, cutoff_us, window_hours=72, half_life_hours=18.0, score_name="p72")
 
+        new_items_24h = (
+            reg_hist.group_by("item_id")
+            .agg(pl.col("event_time_offset_us").min().alias("first_ts"))
+            .filter(pl.col("first_ts") > cutoff_us - 24 * US_IN_HOUR)
+            .select("item_id")
+        )
+        pop_new24 = pop24.join(new_items_24h, on="item_id", how="semi").rename({"p24": "pn24"})
+
         sources["pop_loc24"] = _expand_pop_to_requests(
             pop24, reg_req, ["anchor_location_id"], ["location_id"], "p24", "pop_loc24", k_pop_loc24, blocked_reg
+        )
+        sources["pop_new24"] = _expand_pop_to_requests(
+            pop_new24, reg_req, ["anchor_location_id"], ["location_id"], "pn24", "pop_new24", k_pop_new24, blocked_reg
         )
         sources["pop_loc72"] = _expand_pop_to_requests(
             pop72, reg_req, ["anchor_location_id"], ["location_id"], "p72", "pop_loc72", k_pop_loc72, blocked_reg
@@ -681,7 +841,6 @@ def _process_region(
         fb_df, reg_req, [], [], "fb_score", "fallback", k_fallback, blocked_reg
     )
 
-    # Объединение всех источников с сохранением сырых скоров и рангов для бустинга
     agg_exprs: list[pl.Expr] = []
     for name in SOURCE_NAMES:
         agg_exprs.append(pl.col(f"s_{name}").max().fill_null(0.0).cast(pl.Float32).alias(f"s_{name}"))
@@ -698,34 +857,47 @@ def _process_region(
     n_sources_expr = pl.sum_horizontal([(pl.col(f"r_{name}") < 999).cast(pl.UInt8) for name in SOURCE_NAMES])
 
     merged = (
-        merged.join(reg_req.select("req_idx", "anchor_location_id"), on="req_idx", how="left")
+        merged.join(reg_req.select("req_idx", "user_id", "anchor_item_id", "anchor_location_id"), on="req_idx",
+                    how="left")
         .join(active_reg.select("item_id", "location_id"), on="item_id", how="left")
+        .join(aux_u2i_knn, on=["user_id", "item_id"], how="left")
+        .join(aux_u2i_rec, on=["user_id", "item_id"], how="left")
+        .join(aux_i2i_cov, on=["anchor_item_id", "item_id"], how="left")
+        .join(aux_u2i_cov, on=["user_id", "item_id"], how="left")
         .with_columns(
-            (pl.col("location_id") == pl.col("anchor_location_id")).fill_null(False).cast(pl.Int8).alias("same_loc"),
-            n_sources_expr.alias("n_sources"),
-            pl.sum_horizontal(rrf_terms).cast(pl.Float32).alias("rrf_raw"),
+            [pl.col(c).fill_null(0.0).cast(pl.Float32) for c in AUX_COLS]
+            + [
+                (pl.col("location_id") == pl.col("anchor_location_id")).fill_null(False).cast(pl.Int8).alias(
+                    "same_loc"),
+                n_sources_expr.alias("n_sources"),
+                pl.sum_horizontal(rrf_terms).cast(pl.Float32).alias("rrf_raw"),
+            ]
         )
         .with_columns(
-            (pl.col("rrf_raw") * (1.0 + 0.35 * pl.col("same_loc").cast(pl.Float32))).cast(pl.Float32).alias(
-                "blend_score")
+            (
+                    pl.col("rrf_raw") * (1.0 + 0.35 * pl.col("same_loc").cast(pl.Float32))
+                    + pl.when(pl.col("r_funnel") <= 60).then(10.0).otherwise(0.0)
+            ).cast(pl.Float32).alias("pool_score")
         )
-        .drop(["anchor_location_id", "location_id"])
+        .drop(["user_id", "anchor_item_id", "anchor_location_id", "location_id"])
     )
 
-    return _top_k_with_rank(merged, ["req_idx"], "blend_score", "rank", top_k_final)
+    return _top_k_with_rank(merged, ["req_idx"], "pool_score", "rank", top_k_final).drop("pool_score")
 
 
 def generate_candidates(
         requests_df: pl.DataFrame,
         cutoff_us: int,
-        top_k_final: int = 150,
-        n_user_seeds: int = 8,
+        top_k_final: int = DEFAULT_TOP_K_FINAL,
+        n_user_seeds_knn: int = 20,
+        n_user_seeds_cov: int = 12,
         k_funnel: int = 80,
         k_i2i: int = 80,
-        k_u2i: int = 80,
-        k_pop_loc24: int = 40,
-        k_pop_loc72: int = 40,
-        k_pop_reg24: int = 30,
+        k_u2i: int = 110,
+        k_pop_loc24: int = 35,
+        k_pop_new24: int = 35,
+        k_pop_loc72: int = 25,
+        k_pop_reg24: int = 25,
         k_fallback: int = 15,
         verbose: bool = True,
 ) -> pl.DataFrame:
@@ -747,7 +919,6 @@ def generate_candidates(
         )
     )
 
-    # Читаем запрещённые пары из исходного history.parquet, чтобы учесть даже строки с region_id=null
     req_users_lf = req_meta.select("user_id").unique().lazy()
     blocked_all = (
         pl.scan_parquet(HISTORY_PATH)
@@ -795,11 +966,13 @@ def generate_candidates(
                 blocked_reg=blocked_reg,
                 cutoff_us=cutoff_us,
                 top_k_final=top_k_final,
-                n_user_seeds=n_user_seeds,
+                n_user_seeds_knn=n_user_seeds_knn,
+                n_user_seeds_cov=n_user_seeds_cov,
                 k_funnel=k_funnel,
                 k_i2i=k_i2i,
                 k_u2i=k_u2i,
                 k_pop_loc24=k_pop_loc24,
+                k_pop_new24=k_pop_new24,
                 k_pop_loc72=k_pop_loc72,
                 k_pop_reg24=k_pop_reg24,
                 k_fallback=k_fallback,
@@ -819,9 +992,9 @@ def generate_candidates(
 
 def main() -> None:
     val_req, val_tgt = load_or_create_val_split()
-    val_cands = generate_candidates(val_req, cutoff_us=VAL_CUTOFF_US, top_k_final=150)
+    val_cands = generate_candidates(val_req, cutoff_us=VAL_CUTOFF_US, top_k_final=DEFAULT_TOP_K_FINAL)
 
-    out_path = ARTIFACTS_DIR / "val_cands.parquet"
+    out_path = ARTIFACTS_DIR / f"val_cands_{CAND_VERSION}.parquet"
     val_cands.write_parquet(out_path)
     print(f"Saved val candidates to {out_path}")
 
@@ -837,17 +1010,18 @@ def main() -> None:
         val_tgt,
         val_req,
         k_ndcg=10,
-        k_recalls=(10, 100, 150),
+        k_recalls=(10, 100, DEFAULT_TOP_K_FINAL),
         warm_items=warm_items,
     )
-    print("\n=== STAGE 1 (RRF BLEND) VAL METRICS ===")
+    print(f"\n=== STAGE 1 {CAND_VERSION} (POOL ORDER) VAL METRICS ===")
     for k, v in metrics.items():
         print(f"  {k}: {v:.5f}")
+    print("  (v1 ref: Recall@100=0.38764 | Recall@150=0.41751 | Recall@150_warm=0.57947)")
 
     ablation = evaluate_generator_ablation(val_cands, val_tgt, val_req, SOURCE_NAMES, k=100)
-    print("\n=== PER-GENERATOR RECALL@100 (inside top-150 pool) ===")
+    print(f"\n=== PER-GENERATOR RECALL@100 (inside top-{DEFAULT_TOP_K_FINAL} pool) ===")
     for name, rec, avg_c in ablation:
-        print(f"  {name:<12} | Recall@100={rec:.5f} | avg_cands={avg_c:5.1f}")
+        print(f"  {name:<14} | Recall@100={rec:.5f} | avg_cands={avg_c:5.1f}")
 
 
 if __name__ == "__main__":
