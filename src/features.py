@@ -5,8 +5,15 @@ import polars as pl
 
 from src.config import ACTIVE_CATALOG_PATH, HISTORY_BY_MC_DIR, US_IN_HOUR
 from src.generators import AUX_COLS, SOURCE_NAMES
+from src.u2u import U2U_SCORE_COLS, U2U_USER_COLS
 
 STAT_SOURCES = [s for s in SOURCE_NAMES if s != "fallback"]
+I2I_SOURCES = ("i2i_knn", "i2i_knn_rec", "i2i_knn_int", "i2i_covis", "i2i_act")
+U2I_SOURCES = ("u2i_knn", "u2i_knn_short", "u2i_knn_high", "u2i_knn_rec", "u2i_knn_int", "u2i_covis", "u2i_act")
+U2U_CORE_SOURCES = ("u2u_g1", "u2u_g2", "u2u_int", "u2u_rec_g2", "u2u_rec_int", "u2u_msg_w", "u2u_from_fav",
+                    "u2u_from_msg")
+U2U_RANK_COLS = U2U_CORE_SOURCES + ("u2u_any_share_of_item",)
+
 META_COLS = {"req_idx", "item_id", "rank", "group_id", "label"}
 
 
@@ -25,16 +32,26 @@ def build_microcat_mapping(active_cat: pl.DataFrame) -> pl.DataFrame:
     )
 
 
+def _rrf_sum(names: tuple[str, ...], k: float = 10.0) -> pl.Expr:
+    return pl.sum_horizontal(
+        [
+            pl.when(pl.col(f"r_{s}") < 999)
+            .then(pl.lit(1.0, dtype=pl.Float32) / (pl.lit(k, dtype=pl.Float32) + pl.col(f"r_{s}").cast(pl.Float32)))
+            .otherwise(pl.lit(0.0, dtype=pl.Float32))
+            for s in names
+        ]
+    ).cast(pl.Float32)
+
+
 def _collect_point_in_time_stats(
-        cands_df: pl.DataFrame,
+        cand_items: pl.DataFrame,
         req_meta: pl.DataFrame,
         active_cat: pl.DataFrame,
         cutoff_us: int,
 ) -> dict[str, pl.DataFrame]:
-    cand_items = cands_df.select("item_id").unique()
     anchor_items = req_meta.select(pl.col("anchor_item_id").alias("item_id")).unique()
     needed_items = (
-        pl.concat([cand_items, anchor_items])
+        pl.concat([cand_items.select("item_id"), anchor_items])
         .unique()
         .join(active_cat.select("item_id", "microcat_id"), on="item_id", how="inner")
     )
@@ -157,7 +174,7 @@ def _collect_point_in_time_stats(
                     pl.lit(mc_id, dtype=pl.Int32).alias("microcat_id"),
                     pl.when(pl.col("ub_last_msg_ts").is_not_null())
                     .then(((cutoff_us - pl.col("ub_last_msg_ts")).clip(lower_bound=0) / US_IN_HOUR))
-                    .otherwise(None)
+                    .otherwise(pl.lit(None, dtype=pl.Float64))
                     .cast(pl.Float32)
                     .alias("ub_hours_since_last_msg"),
                 )
@@ -242,7 +259,7 @@ def _collect_point_in_time_stats(
     )
 
     cand_loc = active_cat.select("item_id", pl.col("location_id").alias("cand_location_id")).join(
-        cand_items, on="item_id", how="semi"
+        cand_items.select("item_id"), on="item_id", how="semi"
     )
 
     return {
@@ -257,20 +274,23 @@ def _collect_point_in_time_stats(
 
 
 def _assemble_chunk(
-        cands_chunk: pl.DataFrame,
+        base_chunk: pl.DataFrame,
+        u2u_chunk: pl.DataFrame,
         req_meta_chunk: pl.DataFrame,
         stats: dict[str, pl.DataFrame],
         cutoff_us: int,
 ) -> pl.DataFrame:
-    keep_cand_cols = (
-            ["req_idx", "item_id", "rank", "same_loc", "n_sources", "rrf_raw"]
+    base_keep = (
+            ["req_idx", "item_id", "rank", "n_sources", "rrf_raw"]
             + AUX_COLS
             + [f"s_{s}" for s in STAT_SOURCES]
             + [f"r_{s}" for s in STAT_SOURCES]
     )
+    u2u_keep = ["req_idx", "item_id", "same_loc"] + U2U_SCORE_COLS + U2U_USER_COLS
 
     df = (
-        cands_chunk.select(keep_cand_cols)
+        u2u_chunk.select(u2u_keep)
+        .join(base_chunk.select(base_keep), on=["req_idx", "item_id"], how="left")
         .join(req_meta_chunk, on="req_idx", how="left")
         .join(stats["cand_loc"], on="item_id", how="left")
         .join(stats["ui"], on=["microcat_id", "region_id", "user_id", "item_id"], how="left")
@@ -281,54 +301,63 @@ def _assemble_chunk(
         .join(stats["anchor"], on="anchor_item_id", how="left")
     )
 
-    zero_fill_cols = [
-        "ui_seen",
-        "ui_views_1h",
-        "ui_views_3h",
-        "ui_views_6h",
-        "ui_views_24h",
-        "ui_views_all",
-        "ui_has_fav",
-        "ui_views_after_fav",
-        "ua_views_all",
-        "ua_has_fav",
-        "ul_views_6h",
-        "ul_views_all",
-        "ul_favs_all",
-        "ul_msgs_all",
-        "ul_is_top_loc",
-        "ub_views_6h",
-        "ub_views_all",
-        "ub_uniq_items_6h",
-        "ub_uniq_items_all",
-        "ub_favs_all",
-        "ub_msgs_6h",
-        "ub_msgs_24h",
-        "ub_msgs_all",
-        "i_views_1h",
-        "i_views_3h",
-        "i_views_6h",
-        "i_views_24h",
-        "i_views_72h",
-        "i_views_all",
-        "i_uniq_users_24h",
-        "i_uniq_users_all",
-        "i_views_per_user",
-        "i_views_per_hour_24h",
-        "i_favs_24h",
-        "i_favs_all",
-        "i_msgs_6h",
-        "i_msgs_24h",
-        "i_msgs_all",
-        "a_views_24h",
-        "a_views_all",
-        "a_views_per_hour_24h",
-    ]
+    zero_fill_cols = (
+            AUX_COLS
+            + ["rrf_raw"]
+            + [f"s_{s}" for s in STAT_SOURCES]
+            + U2U_SCORE_COLS
+            + U2U_USER_COLS
+            + [
+                "ui_seen",
+                "ui_views_1h",
+                "ui_views_3h",
+                "ui_views_6h",
+                "ui_views_24h",
+                "ui_views_all",
+                "ui_has_fav",
+                "ui_views_after_fav",
+                "ua_views_all",
+                "ua_has_fav",
+                "ul_views_6h",
+                "ul_views_all",
+                "ul_favs_all",
+                "ul_msgs_all",
+                "ul_is_top_loc",
+                "ub_views_6h",
+                "ub_views_all",
+                "ub_uniq_items_6h",
+                "ub_uniq_items_all",
+                "ub_favs_all",
+                "ub_msgs_6h",
+                "ub_msgs_24h",
+                "ub_msgs_all",
+                "i_views_1h",
+                "i_views_3h",
+                "i_views_6h",
+                "i_views_24h",
+                "i_views_72h",
+                "i_views_all",
+                "i_uniq_users_24h",
+                "i_uniq_users_all",
+                "i_views_per_user",
+                "i_views_per_hour_24h",
+                "i_favs_24h",
+                "i_favs_all",
+                "i_msgs_6h",
+                "i_msgs_24h",
+                "i_msgs_all",
+                "a_views_24h",
+                "a_views_all",
+                "a_views_per_hour_24h",
+            ]
+    )
     df = df.with_columns(
         [pl.col(c).fill_null(0.0).cast(pl.Float32) for c in zero_fill_cols]
+        + [pl.col(f"r_{s}").fill_null(999).cast(pl.UInt16) for s in STAT_SOURCES]
         + [
-            pl.col("same_loc").cast(pl.Int8),
-            pl.col("n_sources").cast(pl.UInt8),
+            pl.col("rank").fill_null(200).cast(pl.UInt16),
+            pl.col("n_sources").fill_null(0).cast(pl.UInt8),
+            pl.col("same_loc").fill_null(0).cast(pl.Int8),
             pl.col("microcat_idx").cast(pl.Int16),
             pl.col("ui_last_ev_code").fill_null(-1.0).cast(pl.Float32),
             pl.col("ui_bucket_rec_rank").fill_null(999.0).cast(pl.Float32),
@@ -340,29 +369,52 @@ def _assemble_chunk(
         ]
     )
 
+    # Построчные производные признаки, декомпозиция RRF и self-loop детекторы
     df = df.with_columns(
         (pl.col("r_funnel") < 999).cast(pl.Float32).alias("in_funnel"),
-        pl.sum_horizontal(
-            [(pl.col(f"r_{s}") < 999).cast(pl.Float32) for s in
-             ("i2i_knn", "i2i_knn_rec", "i2i_knn_int", "i2i_covis", "i2i_act")]
-        ).alias("n_i2i_sources"),
-        pl.sum_horizontal(
-            [(pl.col(f"r_{s}") < 999).cast(pl.Float32) for s in
-             ("u2i_knn", "u2i_knn_short", "u2i_knn_high", "u2i_knn_rec", "u2i_knn_int", "u2i_covis", "u2i_act")]
-        ).alias("n_u2i_sources"),
-        pl.min_horizontal("r_i2i_knn", "r_i2i_knn_rec", "r_i2i_knn_int", "r_i2i_covis", "r_i2i_act").cast(
-            pl.Float32).alias("best_i2i_rank"),
-        pl.min_horizontal("r_u2i_knn", "r_u2i_knn_short", "r_u2i_knn_high", "r_u2i_knn_rec", "r_u2i_knn_int").cast(
-            pl.Float32).alias("best_u2i_knn_rank"),
+        pl.sum_horizontal([(pl.col(f"r_{s}") < 999).cast(pl.Float32) for s in I2I_SOURCES]).alias("n_i2i_sources"),
+        pl.sum_horizontal([(pl.col(f"r_{s}") < 999).cast(pl.Float32) for s in U2I_SOURCES]).alias("n_u2i_sources"),
+        pl.min_horizontal([f"r_{s}" for s in I2I_SOURCES]).cast(pl.Float32).alias("best_i2i_rank"),
+        pl.min_horizontal("r_u2i_knn", "r_u2i_knn_short", "r_u2i_knn_high", "r_u2i_knn_rec", "r_u2i_knn_int")
+        .cast(pl.Float32)
+        .alias("best_u2i_knn_rank"),
+        _rrf_sum(I2I_SOURCES, k=10.0).alias("rrf_i2i"),
+        _rrf_sum(U2I_SOURCES, k=10.0).alias("rrf_u2i"),
         (pl.col("s_u2i_knn_rec") / (pl.col("s_u2i_knn") + 1e-4)).cast(pl.Float32).alias("u2i_rec_to_all"),
         (pl.col("s_u2i_knn_int") / (pl.col("s_u2i_knn") + 1e-4)).cast(pl.Float32).alias("u2i_int_to_all"),
         (pl.col("s_u2i_knn_short") / (pl.col("s_u2i_knn") + 1e-4)).cast(pl.Float32).alias("u2i_short_to_all"),
         (pl.col("s_u2i_knn") / (pl.col("u2i_knn_n_seeds") + 1.0)).cast(pl.Float32).alias("u2i_knn_per_seed"),
         (pl.col("s_u2i_act") / (pl.col("s_u2i_covis") + 1e-4)).cast(pl.Float32).alias("u2i_act_to_covis"),
-        # Вычитаем вклад самого пользователя, чтобы отделить собственный клик от других покупателей
         (pl.col("i2i_co_users") - pl.col("ui_seen")).clip(lower_bound=0.0).cast(pl.Float32).alias("i2i_other_users"),
         (pl.col("u2i_co_users_max") - pl.col("ui_seen")).clip(lower_bound=0.0).cast(pl.Float32).alias(
             "u2i_other_users_max"),
+        # Сигналы чистого User-User CF (концентрация близнецов, конверсия и специфичность)
+        (pl.col("u2u_g2") / (pl.col("u2u_g1") + 1e-5)).cast(pl.Float32).alias("u2u_conc_2_1"),
+        (pl.col("u2u_g3") / (pl.col("u2u_g2") + 1e-5)).cast(pl.Float32).alias("u2u_conc_3_2"),
+        ((pl.col("u2u_msg_w") + 0.02) / (pl.col("u2u_any_w") + 0.5)).cast(pl.Float32).alias("u2u_twin_ctr_msg"),
+        ((pl.col("u2u_fav_w") + 0.05) / (pl.col("u2u_any_w") + 0.5)).cast(pl.Float32).alias("u2u_twin_ctr_fav"),
+        ((pl.col("u2u_msg_cnt") + 0.1) / (pl.col("u2u_any_cnt") + 3.0)).cast(pl.Float32).alias("u2u_twin_msg_cnt_rate"),
+        (pl.col("u2u_int") / (pl.col("u2u_g2") + 1e-5)).cast(pl.Float32).alias("u2u_int_to_g2"),
+        (pl.col("u2u_rec_g2") / (pl.col("u2u_g2") + 1e-5)).cast(pl.Float32).alias("u2u_rec_to_all"),
+        (pl.col("u2u_from_msg") / (pl.col("u2u_g1") + 1e-5)).cast(pl.Float32).alias("u2u_msg_to_all"),
+        (pl.col("u2u_from_fav") / (pl.col("u2u_g1") + 1e-5)).cast(pl.Float32).alias("u2u_fav_to_all"),
+        (pl.col("u2u_g1") / (pl.col("u2u_any_cnt") + 1.0)).cast(pl.Float32).alias("u2u_g1_per_cnt"),
+        (pl.col("u2u_g2") / (pl.col("u2u_any_cnt") + 1.0)).cast(pl.Float32).alias("u2u_g2_per_cnt"),
+        (pl.col("u2u_g1") / (pl.col("u_max_twin_sim") + 1e-4)).cast(pl.Float32).alias("u2u_g1_norm_maxsim"),
+        (pl.col("u2u_g1") / (pl.col("s_u2i_knn") + 1e-4)).cast(pl.Float32).alias("u2u_vs_u2i"),
+        (pl.col("u2u_g1") * pl.col("ui_seen")).cast(pl.Float32).alias("u2u_g1_x_seen"),
+        (pl.col("u2u_msg_w") * pl.col("ui_seen")).cast(pl.Float32).alias("u2u_msg_w_x_seen"),
+        (pl.col("u2u_g1") * pl.col("ui_has_fav")).cast(pl.Float32).alias("u2u_g1_x_fav"),
+        (pl.col("u2u_g1") * pl.col("same_loc").cast(pl.Float32)).cast(pl.Float32).alias("u2u_g1_x_same_loc"),
+        (pl.col("u2u_any_cnt") / ((pl.col("i_uniq_users_all") - pl.col("ui_seen")).clip(lower_bound=0.0) + 1.0))
+        .clip(upper_bound=1.0)
+        .cast(pl.Float32)
+        .alias("u2u_any_share_of_item"),
+        (pl.col("u2u_msg_cnt") / (pl.col("i_msgs_all") + 1.0))
+        .clip(upper_bound=1.0)
+        .cast(pl.Float32)
+        .alias("u2u_msg_share_of_item"),
+        # Временные признаки воронки пользователя
         pl.when(pl.col("ui_seen") == 1.0)
         .then((cutoff_us - pl.col("ui_last_ts")).clip(lower_bound=0) / US_IN_HOUR)
         .otherwise(pl.lit(None, dtype=pl.Float64))
@@ -423,6 +475,26 @@ def _assemble_chunk(
             "anchor_hours_ago"),
     )
 
+    # Ранги чистых u2u-сигналов внутри запроса и лифт конверсии близнецов над средней
+    df = df.with_columns(
+        [(pl.col("u2u_twin_ctr_msg") / (pl.col("i_ctr_msg") + 1e-4)).cast(pl.Float32).alias("u2u_twin_msg_lift")]
+        + [
+            pl.when(pl.col(c) > 0.0)
+        .then(pl.col(c).rank(method="min", descending=True).over("req_idx"))
+        .otherwise(999.0)
+        .cast(pl.Float32)
+        .alias(f"r_{c}")
+            for c in U2U_RANK_COLS
+        ]
+    )
+
+    df = df.with_columns(
+        _rrf_sum(U2U_CORE_SOURCES, k=10.0).alias("rrf_u2u"),
+        pl.sum_horizontal([(pl.col(f"r_{s}") < 999).cast(pl.Float32) for s in U2U_CORE_SOURCES]).alias("n_u2u_sources"),
+        pl.min_horizontal("r_u2u_g1", "r_u2u_g2", "r_u2u_int", "r_u2u_rec_g2").cast(pl.Float32).alias("best_u2u_rank"),
+        (pl.col("r_u2u_g1") - pl.col("r_u2i_knn").cast(pl.Float32)).cast(pl.Float32).alias("u2i_minus_u2u_rank"),
+    )
+
     rel_cols = [
         "s_u2i_knn",
         "s_u2i_knn_rec",
@@ -431,10 +503,29 @@ def _assemble_chunk(
         "s_u2i_knn_high",
         "s_i2i_knn",
         "s_u2i_act",
-        "rrf_raw",
+        "u2u_g1",
+        "u2u_g2",
+        "u2u_int",
+        "u2u_rec_g2",
+        "u2u_msg_w",
+        "u2u_any_share_of_item",
+        "rrf_i2i",
+        "rrf_u2i",
+        "rrf_u2u",
         "i_views_per_hour_24h",
     ]
-    z_cols = ["s_u2i_knn", "s_u2i_knn_int", "s_u2i_knn_rec", "rrf_raw"]
+    z_cols = [
+        "s_u2i_knn",
+        "s_u2i_knn_rec",
+        "u2u_g1",
+        "u2u_g2",
+        "u2u_int",
+        "u2u_rec_g2",
+        "u2u_any_share_of_item",
+        "rrf_i2i",
+        "rrf_u2i",
+        "rrf_u2u",
+    ]
 
     df = df.with_columns(
         [
@@ -450,7 +541,8 @@ def _assemble_chunk(
         + [
             (pl.col("s_u2i_knn") - pl.col("s_u2i_knn").max().over("req_idx")).cast(pl.Float32).alias(
                 "s_u2i_knn_diff_max"),
-            (pl.col("rrf_raw") - pl.col("rrf_raw").max().over("req_idx")).cast(pl.Float32).alias("rrf_raw_diff_max"),
+            (pl.col("u2u_g1") - pl.col("u2u_g1").max().over("req_idx")).cast(pl.Float32).alias("u2u_g1_diff_max"),
+            (pl.col("rrf_u2u") - pl.col("rrf_u2u").max().over("req_idx")).cast(pl.Float32).alias("rrf_u2u_diff_max"),
             pl.when(pl.col("ui_seen") == 1.0)
         .then(pl.col("ui_span_hours") / (pl.col("ui_hours_since_first") + 0.1))
         .otherwise(pl.lit(None, dtype=pl.Float32))
@@ -466,8 +558,30 @@ def _assemble_chunk(
         .otherwise(999.0)
         .cast(pl.Float32)
         .alias("ui_fav_recency_rank_in_req"),
+            # Сравнительные ранги строго среди уже просмотренных пользователем объявлений
+            pl.when(pl.col("ui_seen") == 1.0)
+        .then(pl.col("u2u_g1").rank(method="min", descending=True).over(["req_idx", "ui_seen"]))
+        .otherwise(999.0)
+        .cast(pl.Float32)
+        .alias("u2u_g1_rank_in_funnel"),
+            pl.when(pl.col("ui_seen") == 1.0)
+        .then(pl.col("s_u2i_knn").rank(method="min", descending=True).over(["req_idx", "ui_seen"]))
+        .otherwise(999.0)
+        .cast(pl.Float32)
+        .alias("s_u2i_knn_rank_in_funnel"),
+            pl.when(pl.col("ui_seen") == 1.0)
+        .then(pl.col("i_ctr_msg").rank(method="min", descending=True).over(["req_idx", "ui_seen"]))
+        .otherwise(999.0)
+        .cast(pl.Float32)
+        .alias("i_ctr_msg_rank_in_funnel"),
+            pl.when(pl.col("ui_seen") == 1.0)
+        .then(pl.col("i_recency_hours").fill_null(9999.0).rank(method="min").over(["req_idx", "ui_seen"]))
+        .otherwise(999.0)
+        .cast(pl.Float32)
+        .alias("i_recency_rank_in_funnel"),
             pl.col("in_funnel").sum().over("req_idx").cast(pl.Float32).alias("req_n_funnel"),
             pl.col("s_u2i_knn").max().over("req_idx").cast(pl.Float32).alias("req_max_u2i_knn"),
+            pl.col("u2u_g1").max().over("req_idx").cast(pl.Float32).alias("req_max_u2u_g1"),
             pl.col("same_loc").cast(pl.Float32).mean().over("req_idx").cast(pl.Float32).alias("req_same_loc_share"),
             (pl.col("i_age_hours") - pl.col("i_age_hours").min().over("req_idx")).cast(pl.Float32).alias(
                 "i_age_hours_diff_min"),
@@ -483,7 +597,6 @@ def _assemble_chunk(
         "microcat_id",
         "region_id",
         "cand_location_id",
-        "ui_seen",
         "ui_first_ts",
         "ui_last_ts",
         "ui_last_fav_ts",
@@ -493,22 +606,23 @@ def _assemble_chunk(
         "a_ctr_msg",
         "a_views_per_hour_24h",
     ]
-    return df.drop(drop_cols)
+    return df.drop(drop_cols).sort(["req_idx", "item_id"])
 
 
 def build_features_batched(
-        cands_df: pl.DataFrame,
+        base_cands_path: Path,
+        u2u_path: Path,
         requests_df: pl.DataFrame,
         cutoff_us: int,
+        out_path: Path,
         active_cat: pl.DataFrame | None = None,
-        req_batch_size: int = 18_000,
-        out_path: Path | None = None,
+        req_batch_size: int = 15_000,
         batch_transform: Callable[[pl.DataFrame], pl.DataFrame] | None = None,
         verbose: bool = True,
-) -> pl.DataFrame | None:
+) -> None:
     """
-    Собирает фичи чанками по req_idx, сохраняя точность всех .over('req_idx') выражений
-    и удерживая низкий пик оперативной памяти.
+    Собирает point-in-time фичи (v2 + self-loop-free U2U) чанками по req_idx
+    и записывает отсортированный parquet с низким пиком оперативной памяти.
     """
     t0 = time.time()
     if active_cat is None:
@@ -525,46 +639,36 @@ def build_features_batched(
         .join(mc_map, on="microcat_id", how="left")
     )
 
-    stats = _collect_point_in_time_stats(cands_df, req_meta, active_cat, cutoff_us)
-    uniq_reqs = cands_df.select(pl.col("req_idx").cast(pl.UInt32)).unique().sort("req_idx")
+    base_lf = pl.scan_parquet(base_cands_path)
+    u2u_lf = pl.scan_parquet(u2u_path)
+    cand_items = u2u_lf.select("item_id").unique().collect()
+    stats = _collect_point_in_time_stats(cand_items, req_meta, active_cat, cutoff_us)
+    uniq_reqs = u2u_lf.select(pl.col("req_idx").cast(pl.UInt32)).unique().sort("req_idx").collect()
 
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     part_paths: list[Path] = []
-    mem_parts: list[pl.DataFrame] = []
     total_rows = 0
     n_feats = 0
 
     for b_idx, offset in enumerate(range(0, len(uniq_reqs), req_batch_size)):
         req_slice = uniq_reqs.slice(offset, req_batch_size)
-        c_chunk = cands_df.join(req_slice, on="req_idx", how="semi")
+        u_chunk = u2u_lf.join(req_slice.lazy(), on="req_idx", how="semi").collect()
+        b_chunk = base_lf.join(req_slice.lazy(), on="req_idx", how="semi").collect()
         r_chunk = req_meta.join(req_slice, on="req_idx", how="semi")
-        f_chunk = _assemble_chunk(c_chunk, r_chunk, stats, cutoff_us)
+        f_chunk = _assemble_chunk(b_chunk, u_chunk, r_chunk, stats, cutoff_us)
         if batch_transform is not None:
             f_chunk = batch_transform(f_chunk)
         n_feats = len(get_feature_cols(f_chunk))
         total_rows += len(f_chunk)
-        if out_path is not None:
-            part_p = out_path.parent / f".tmp_{out_path.stem}_part{b_idx}.parquet"
-            f_chunk.write_parquet(part_p)
-            part_paths.append(part_p)
-        else:
-            mem_parts.append(f_chunk)
+        part_p = out_path.parent / f".tmp_{out_path.stem}_part{b_idx}.parquet"
+        f_chunk.write_parquet(part_p)
+        part_paths.append(part_p)
 
-    if out_path is not None:
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        pl.scan_parquet(part_paths).sink_parquet(out_path)
-        for p in part_paths:
-            p.unlink(missing_ok=True)
-        if verbose:
-            print(
-                f"  Wrote {n_feats} features for {total_rows:,} rows "
-                f"-> {out_path.name} ({time.time() - t0:.1f}s)"
-            )
-        return None
-
-    res = pl.concat(mem_parts)
+    pl.scan_parquet(part_paths).sink_parquet(out_path)
+    for p in part_paths:
+        p.unlink(missing_ok=True)
     if verbose:
         print(
-            f"  Built {n_feats} features for {total_rows:,} rows "
-            f"(cutoff={cutoff_us // US_IN_HOUR}h) in {time.time() - t0:.1f}s"
+            f"  Wrote {n_feats} features for {total_rows:,} rows "
+            f"-> {out_path.name} ({time.time() - t0:.1f}s)"
         )
-    return res
