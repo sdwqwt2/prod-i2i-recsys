@@ -672,3 +672,68 @@ def build_features_batched(
             f"  Wrote {n_feats} features for {total_rows:,} rows "
             f"-> {out_path.name} ({time.time() - t0:.1f}s)"
         )
+
+
+def add_extra_features(df: pl.DataFrame) -> pl.DataFrame:
+    """28 построчных v3.5 признаков без группового сдвига при сэмплировании негативов."""
+    c = lambda name: pl.col(name).cast(pl.Float32)
+    f32 = lambda val: pl.lit(val, dtype=pl.Float32)
+
+    age_clip = c("i_age_hours").clip(lower_bound=f32(0.5), upper_bound=f32(24.0))
+    same_f = c("same_loc")
+
+    out = df.with_columns(
+        (c("s_u2i_knn_rel_max") * c("u2u_g1_rel_max")).clip(lower_bound=f32(0.0)).sqrt().alias("geom_u2i_u2u"),
+        (c("s_u2i_knn_rec_rel_max") * c("u2u_rec_g2_rel_max")).clip(lower_bound=f32(0.0)).sqrt().alias("geom_rec_u2u"),
+        (c("s_u2i_knn_int_rel_max") * c("u2u_int_rel_max")).clip(lower_bound=f32(0.0)).sqrt().alias("geom_int_u2u"),
+        (c("rrf_u2u") + c("rrf_i2i")).alias("rrf_clean"),
+        (c("u2u_g1_z") * c("s_u2i_knn_z")).alias("u2u_x_u2i_z"),
+        (c("u2u_g1_z") - c("s_u2i_knn_z")).alias("u2u_minus_u2i_z"),
+        (c("s_u2i_knn_rel_max") * same_f).alias("s_u2i_knn_x_same_loc"),
+        (c("s_u2i_knn_rec_rel_max") * same_f).alias("s_u2i_rec_x_same_loc"),
+        (c("s_i2i_knn_rel_max") * same_f).alias("s_i2i_knn_x_same_loc"),
+        (c("in_funnel") * same_f).alias("in_funnel_x_same_loc"),
+        (c("ui_has_fav") * same_f).alias("fav_x_same_loc"),
+        (c("ui_has_fav") * c("u2u_g1_z")).alias("fav_x_u2u_z"),
+        (c("ui_seen") * c("u2u_g1_z")).alias("seen_x_u2u_z"),
+        (c("i_msgs_24h") / age_clip).fill_null(f32(0.0)).alias("i_msg_vph_24h"),
+        (c("i_favs_24h") / age_clip).fill_null(f32(0.0)).alias("i_fav_vph_24h"),
+        (c("i_uniq_users_24h") / age_clip).fill_null(f32(0.0)).alias("i_uniq_vph_24h"),
+        (c("i_msgs_6h") / (c("i_msgs_24h") + f32(0.5))).alias("i_msg_vel_6_24"),
+        (c("i_age_hours") <= f32(6.0)).fill_null(False).cast(pl.Float32).alias("is_new_6h"),
+        (c("i_age_hours") <= f32(24.0)).fill_null(False).cast(pl.Float32).alias("is_new_24h"),
+        (c("i_recency_hours") / (c("i_age_hours") + f32(1.0))).fill_null(f32(1.0)).alias("i_recency_over_age"),
+        (c("u2u_rec_g2") / (c("u_rec_max_twin_sim") + f32(1e-4))).alias("u2u_rec_norm_maxsim"),
+        (f32(1.0) / (f32(1.0) + c("ui_hours_since_last") / f32(6.0))).fill_null(f32(0.0)).alias("ui_recency_decay_6h"),
+        (f32(1.0) / (f32(1.0) + c("ui_hours_since_fav") / f32(24.0))).fill_null(f32(0.0)).alias("ui_fav_decay_24h"),
+        (c("ui_seen") * c("i_vel_6_24")).alias("ui_seen_x_i_vel"),
+        (c("ui_seen") * c("i_msgs_6h")).alias("ui_seen_x_i_msgs_6h"),
+        pl.when(c("r_funnel") < f32(999.0))
+        .then(f32(1.0) / (f32(1.0) + c("r_funnel")))
+        .otherwise(f32(0.0))
+        .alias("inv_r_funnel"),
+        pl.when(c("r_u2u_g1") < f32(999.0))
+        .then(f32(1.0) / (f32(1.0) + c("r_u2u_g1")))
+        .otherwise(f32(0.0))
+        .alias("inv_r_u2u_g1"),
+        pl.when(c("r_u2i_knn") < f32(999.0))
+        .then(f32(1.0) / (f32(1.0) + c("r_u2i_knn")))
+        .otherwise(f32(0.0))
+        .alias("inv_r_u2i_knn"),
+    )
+    if "als_rec_u_cos_z" in out.columns and "seq_u5_fwd_prob_sum" in out.columns:
+        out = out.with_columns(
+            (c("als_rec_u_cos") - c("als_u_cos")).alias("als_rec_minus_base_cos"),
+            (c("als_rec_u_dot") - c("als_u_dot")).alias("als_rec_minus_base_dot"),
+            (c("als_u_cos") * same_f).alias("als_u_cos_x_same_loc"),
+            (c("als_rec_u_cos") * same_f).alias("als_rec_u_cos_x_same_loc"),
+            (c("als_u5_noself_cos") * same_f).alias("als_u5_x_same_loc"),
+            (c("als_rec_u_cos_z") * c("u2u_g1_z")).alias("als_rec_x_u2u_z"),
+            (c("als_u_cos_z") - c("u2u_g1_z")).alias("als_u_cos_minus_u2u_z"),
+            (c("als_rec_u_cos") * c("ui_seen")).alias("als_rec_x_seen"),
+            (c("als_rec_u_cos") * c("ui_has_fav")).alias("als_rec_x_fav"),
+            (c("seq_u5_fwd_prob_sum") * same_f).alias("seq_u5_x_same_loc"),
+            (c("seq_anc_fwd_prob") * same_f).alias("seq_anc_x_same_loc"),
+            (c("geo_loc_trans_prob") / (c("geo_loc_self_prob") + f32(1e-4))).alias("geo_loc_trans_rel_self"),
+        )
+    return out

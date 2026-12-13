@@ -20,6 +20,7 @@ from src.validation import load_or_create_val_split
 
 SEQ_GEO_VERSION = "v1"
 TRAIN_CUTOFF_HOURS_7D = (-48, -72, -96, -120, -144, -168, -192)
+TRAIN_CUTOFF_HOURS_11D = (-48, -72, -96, -120, -144, -168, -192, -216, -240, -264, -288)
 
 SEQ_GEO_COLS = [
     # Anchor -> candidate directed Markov transitions
@@ -428,13 +429,15 @@ def build_seq_geo_for_split(
         cutoff_us: int,
         force: bool = False,
         max_mcs: int | None = None,
+    pool_version: str = U2U_VERSION,
+    out_version: str = SEQ_GEO_VERSION,
 ) -> pl.DataFrame:
-    out_path = ARTIFACTS_DIR / f"{tag}_seq_geo_{SEQ_GEO_VERSION}.parquet"
+    out_path = ARTIFACTS_DIR / f"{tag}_seq_geo_{out_version}.parquet"
     if max_mcs is None and out_path.exists() and not force:
         print(f"Using cached {out_path.name}")
         return pl.read_parquet(out_path)
 
-    pool_path = ARTIFACTS_DIR / f"{tag}_u2u_{U2U_VERSION}.parquet"
+    pool_path = ARTIFACTS_DIR / f"{tag}_u2u_{pool_version}.parquet"
     assert pool_path.exists(), f"Missing candidate pool: {pool_path}"
 
     t0 = time.time()
@@ -544,6 +547,8 @@ def main() -> None:
     parser.add_argument("--smoke", action="store_true", help="Run on first 2 microcategories of val without saving")
     parser.add_argument("--eval", action="store_true", help="Evaluate solo signal strength on val")
     parser.add_argument("--force", action="store_true", help="Overwrite cached parquet files")
+    parser.add_argument("--pool-version", default=U2U_VERSION)
+    parser.add_argument("--out-version", default=SEQ_GEO_VERSION)
     args = parser.parse_args()
 
     val_req, val_tgt = load_or_create_val_split()
@@ -554,21 +559,23 @@ def main() -> None:
 
     if args.splits == "all":
         tags = ["val", "test"] + [f"train_m{abs(h)}" for h in TRAIN_CUTOFF_HOURS_7D]
+    elif args.splits == "all11":
+        tags = ["val", "test"] + [f"train_m{abs(h)}" for h in TRAIN_CUTOFF_HOURS_11D]
     else:
         tags = [t.strip() for t in args.splits.split(",") if t.strip()]
 
     for tag in tags:
         if tag == "val":
-            val_sg = build_seq_geo_for_split("val", val_req, VAL_CUTOFF_US, force=args.force)
+            val_sg = build_seq_geo_for_split("val", val_req, VAL_CUTOFF_US, force=args.force, pool_version=args.pool_version, out_version=args.out_version)
             if args.eval:
                 _eval_val(val_sg, val_req, val_tgt)
         elif tag == "test":
             test_req = pl.read_parquet(REQUESTS_PATH).with_row_index("req_idx")
-            build_seq_geo_for_split("test", test_req, TEST_CUTOFF_US, force=args.force)
+            build_seq_geo_for_split("test", test_req, TEST_CUTOFF_US, force=args.force, pool_version=args.pool_version, out_version=args.out_version)
         elif tag.startswith("train_m"):
             hours = -int(tag.replace("train_m", ""))
             req_df = pl.read_parquet(ARTIFACTS_DIR / f"{tag}_requests.parquet")
-            build_seq_geo_for_split(tag, req_df, hours * US_IN_HOUR, force=args.force)
+            build_seq_geo_for_split(tag, req_df, hours * US_IN_HOUR, force=args.force, pool_version=args.pool_version, out_version=args.out_version)
         else:
             raise ValueError(f"Unknown split tag: {tag}")
 

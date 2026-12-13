@@ -1,0 +1,8 @@
+polars==2.2.0
+numpy==2.5.5
+scipy==1.18.1
+lightgbm==4.7.0
+xgboost==3.4.1
+catboost==1.2.10
+implicit==0.7.3
+scikit-learn==1.10.0
