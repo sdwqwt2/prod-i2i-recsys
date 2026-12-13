@@ -171,8 +171,7 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-Запуск полного цикла обучения, валидации, `refit 12d`, сборки `outputs/answer.csv` и проверки ограничений (при наличии
-базовых кэшей `v2 + U2U` добавьте `--rebuild-data` для пересчёта `als_s1`, `seq_geo` и `build_v5`):
+Запуск полного цикла обучения, валидации, `refit 12d`, сборки `outputs/answer.csv` и проверки ограничений (флаг `--rebuild-data` строит весь пайплайн с нуля из сырых `data/*.parquet`: `prepare_data` → сплиты → `v2` → `U2U` → `BM25-ALS` → `seq_geo` → `build_v5`, переиспользуя уже готовые кэши без `--force`):
 
 ```bash
 python -u -m src.run_v5_pipeline --rebuild-data
